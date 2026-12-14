@@ -1,0 +1,35 @@
+name: Release notes
+
+# Keeps a published release body in sync with direct-connect/RELEASE_NOTES.md without rebuilding
+# the APKs: editing the notes runs this workflow, and it can also be dispatched by hand for any
+# tag. The build workflow (direct-release.yml) creates the release; this one only edits its body.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to refresh (leave empty for the latest release)"
+        required: false
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - "direct-connect/RELEASE_NOTES.md"
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update release body
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$(gh release view --json tagName --jq .tagName)}"
+          echo "Refreshing the notes of ${tag}"
+          gh release edit "$tag" --notes-file direct-connect/RELEASE_NOTES.md
+          gh release view "$tag" --json tagName,url --jq '"ok: \(.tagName) \(.url)"'
