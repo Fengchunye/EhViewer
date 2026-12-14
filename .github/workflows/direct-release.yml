@@ -114,13 +114,9 @@ jobs:
         run: |
           set -euo pipefail
           task="assemble${{ matrix.variant == 'release' && 'Release' || 'Debug' }}"
-          extra=()
-          # lintVital is upstream's release gate; it is skipped here because this variant is
-          # signed with a throwaway key and never uploaded as an upstream release.
-          if [[ "${{ matrix.variant }}" == "release" ]]; then
-            extra=(-x lintVitalRelease -x lintVitalAnalyzeRelease)
-          fi
-          ./gradlew ":app:${task}" -PreleaseAbi=arm64-v8a "${extra[@]}" --console=plain --no-daemon
+          # lintVital is upstream's release gate and has no Gradle task under AGP 9; assemble*
+          # never depends on it, so the throwaway-key release variant needs no exclusions.
+          ./gradlew ":app:${task}" -PreleaseAbi=arm64-v8a --console=plain --no-daemon
 
       - name: Collect APK
         run: |
