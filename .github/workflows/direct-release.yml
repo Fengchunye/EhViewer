@@ -1,0 +1,167 @@
+name: Direct build
+
+# Builds the direct-connect variant (debug + release) on a Linux runner, where the native
+# prerequisites the project expects (autotools, no WSL) are available, and publishes both APKs
+# as a GitHub Release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave empty to derive v<version>-direct.<run number>)"
+        required: false
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - "direct-connect/**"
+      - ".github/workflows/direct-release.yml"
+      - "app/**"
+      - "core/**"
+      - "native/**"
+      - "build-logic/**"
+      - "gradle/**"
+      - "build.gradle.kts"
+      - "settings.gradle.kts"
+      - "gradle.properties"
+      - "rust-toolchain.toml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: direct-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^val releaseVersion = "\([^"]*\)"$/\1/p' app/build.gradle.kts)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Cannot read releaseVersion"; exit 1; }
+          tag="${INPUT_TAG:-v${version}-direct.${GITHUB_RUN_NUMBER}}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Publishing as $tag"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [debug, release]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply direct-connect patches
+        run: |
+          set -euo pipefail
+          git apply --check direct-connect/0001-direct-connect.patch
+          git apply direct-connect/0001-direct-connect.patch
+          git apply --check direct-connect/0002-native-build-fixes.patch
+          git apply direct-connect/0002-native-build-fixes.patch
+          git diff --stat
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Android SDK packages
+        run: |
+          set -euo pipefail
+          sdkmanager="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          # A minor SDK release carries its decimal version in the package id (android-37.0);
+          # older images only know the integer alias, so try both before failing.
+          platform_ok=0
+          for pkg in "platforms;android-37.0" "platforms;android-37"; do
+            if "$sdkmanager" "$pkg" > /dev/null; then platform_ok=1; break; fi
+            echo "::warning::sdkmanager could not install ${pkg}"
+          done
+          if [ "$platform_ok" -ne 1 ]; then
+            "$sdkmanager" --list | grep -E 'platforms;android-3[0-9]' || true
+            echo "::error::No Android platform package for compileSdk 37 is available"
+            exit 1
+          fi
+          # One package per invocation: sdkmanager treats unknown neighbours in a multi-package
+          # call as a hard failure instead of skipping them.
+          for pkg in "build-tools;37.0.0" "ndk;29.0.14206865" "cmake;3.22.1"; do
+            "$sdkmanager" "$pkg"
+          done
+
+      - name: Native host prerequisites
+        run: sudo apt-get update && sudo apt-get install -y autoconf automake pkg-config m4
+
+      - name: Rust toolchain
+        # rust-toolchain.toml pins the nightly, the Android targets and the components.
+        run: |
+          set -euo pipefail
+          rustup show
+          cargo --version
+
+      - name: Build ${{ matrix.variant }} APK
+        run: |
+          set -euo pipefail
+          task="assemble${{ matrix.variant == 'release' && 'Release' || 'Debug' }}"
+          extra=()
+          # lintVital is upstream's release gate; it is skipped here because this variant is
+          # signed with a throwaway key and never uploaded as an upstream release.
+          if [[ "${{ matrix.variant }}" == "release" ]]; then
+            extra=(-x lintVitalRelease -x lintVitalAnalyzeRelease)
+          fi
+          ./gradlew ":app:${task}" -PreleaseAbi=arm64-v8a "${extra[@]}" --console=plain --no-daemon
+
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^val releaseVersion = "\([^"]*\)"$/\1/p' app/build.gradle.kts)
+          apk=$(find app/build/outputs/apk -name '*arm64-v8a*.apk' | head -1)
+          [[ -f "$apk" ]] || { echo "::error::No arm64 APK was produced"; find app/build/outputs -name '*.apk'; exit 1; }
+          mkdir -p dist
+          cp "$apk" "dist/EhViewer-${version}-arm64-v8a-${{ matrix.variant }}.apk"
+          sha256sum dist/*.apk > "dist/SHA256SUMS-${{ matrix.variant }}.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ matrix.variant }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: apk-*
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        run: |
+          set -euo pipefail
+          find dist -type f -printf '%P\n' | sort
+          cat dist/SHA256SUMS-*.txt
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.apk dist/SHA256SUMS-*.txt --clobber
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --latest \
+              --notes-file direct-connect/RELEASE_NOTES.md \
+              dist/*.apk dist/SHA256SUMS-*.txt
+          fi
