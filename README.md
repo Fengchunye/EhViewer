@@ -89,6 +89,15 @@ A modern EhViewer fork dedicated to high-performance
 with [Material Design 3](https://m3.material.io/)
 and [Dynamic Color](https://m3.material.io/styles/color/dynamic-color/overview) Support
 
+This fork adds a **direct-connection** mode: E-Hentai / ExHentai are resolved through built-in
+addresses and Cloudflare fronting, and the TLS handshake to those hosts carries no SNI, so the app
+works without a system proxy. The switch lives in **Settings → Advanced → Direct connection** and is
+on by default; see [Direct connection](#direct-connection) for the mechanism and its limits.
+
+**直连功能**：内置 Hosts + Cloudflare 域前置解析，对这些域名去掉 TLS SNI，E-Hentai / ExHentai 与 GitHub
+更新检查无需系统代理；开关在 **设置 → 高级 → 直连**，默认开启。机制与限制见
+[Direct connection](#direct-connection)。
+
 # Download
 
 APKs are built and published by the [`Direct build`](https://github.com/Fengchunye/EhViewer/actions/workflows/direct-release.yml)
