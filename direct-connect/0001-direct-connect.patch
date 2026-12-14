@@ -1,0 +1,376 @@
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/EhApplication.kt b/app/src/main/kotlin/com/hippo/ehviewer/EhApplication.kt
+index e0ef2d6..1a1a484 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/EhApplication.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/EhApplication.kt
+@@ -235,7 +235,9 @@ class EhApplication : Application(), SingletonImageLoader.Factory {
+             private set
+
+         val ktorClient by lazy {
+-            val cronet = if (isCronetAvailable && Settings.enableCronet.value) {
++            // Direct connection rewrites DNS answers and drops SNI, which only works with the
++            // OkHttp engine, so Cronet is skipped while it is enabled.
++            val cronet = if (isCronetAvailable && Settings.enableCronet.value && !Settings.directConnect.value) {
+                 try {
+                     HttpClient(Cronet) {
+                         engine { configureClient(Settings.enableQuic.value) }
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/Settings.kt b/app/src/main/kotlin/com/hippo/ehviewer/Settings.kt
+index 057e383..8fe3672 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/Settings.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/Settings.kt
+@@ -111,6 +111,7 @@ object Settings : DataStorePreferences(null) {
+     val saveParseErrorBody = boolPref("save_parse_error_body", true)
+     val saveCrashLog = boolPref("save_crash_log", true)
+     val readCacheSize = intPref("read_cache_size_2", 640)
++    val directConnect = boolPref("direct_connect", true)
+     val enableCronet = boolPref("enable_cronet", true)
+     val enableQuic = boolPref("enable_quic", true)
+     val hardwareBitmapThreshold = intPref("hardware_bitmap_threshold", 16384)
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/client/EhDns.kt b/app/src/main/kotlin/com/hippo/ehviewer/client/EhDns.kt
+new file mode 100644
+index 0000000..5fbf7b1
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/client/EhDns.kt
+@@ -0,0 +1,84 @@
++/*
++ * Copyright 2026 ZhanZiyuan
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.hippo.ehviewer.client
++
++import com.ehviewer.core.util.isAtLeastQ
++import java.net.InetAddress
++import okhttp3.AsyncDns
++import okhttp3.Dns
++import okhttp3.android.AndroidAsyncDns
++
++/**
++ * Cloudflare publishes every proxied zone under `<zone>.cdn.cloudflare.net`, which keeps
++ * resolving to that zone's edge addresses even when the zone's own name is poisoned.
++ */
++private const val CLOUDFLARE_CDN_SUFFIX = ".cdn.cloudflare.net"
++
++/** Zones resolved through the Cloudflare edge name instead of their public name. */
++private val cloudflareFrontedDomains = setOf(
++    "e-hentai.org",
++    "api.e-hentai.org",
++    "upload.e-hentai.org",
++    "forums.e-hentai.org",
++    "exhentai.org",
++    "s.exhentai.org",
++    "testingcf.jsdelivr.net",
++)
++
++/** Domains whose TLS SNI is dropped by [EhSSLSocketFactory]. */
++internal val sniFrontedDomains = setOf(
++    "github.com",
++    "api.github.com",
++    "ehgt.org",
++    "gt0.ehgt.org",
++    "gt1.ehgt.org",
++    "gt2.ehgt.org",
++    "gt3.ehgt.org",
++    "ul.ehgt.org",
++    "e-hentai.org",
++    "api.e-hentai.org",
++    "forums.e-hentai.org",
++    "repo.e-hentai.org",
++    "upload.e-hentai.org",
++    "exhentai.org",
++    "s.exhentai.org",
++)
++
++private val systemDns: Dns = if (isAtLeastQ) {
++    AsyncDns.toDns(AndroidAsyncDns.IPv4, AndroidAsyncDns.IPv6)
++} else {
++    Dns.SYSTEM
++}
++
++/**
++ * Resolver used by the OkHttp engine when direct connection is enabled.
++ *
++ * Built-in addresses win for known hosts, Cloudflare-fronted zones are resolved through the
++ * edge name, and everything else keeps using the system resolver. Answers are shuffled so a
++ * dead entry does not pin every connection.
++ */
++object EhDns : Dns {
++    override fun lookup(hostname: String): List<InetAddress> {
++        EhHosts[hostname]?.let { return it.shuffled() }
++        val target = when (hostname) {
++            // ExHentai answers on the wildcard certificate of s.exhentai.org.
++            "exhentai.org" -> "s.exhentai.org$CLOUDFLARE_CDN_SUFFIX"
++            in cloudflareFrontedDomains -> "$hostname$CLOUDFLARE_CDN_SUFFIX"
++            else -> hostname
++        }
++        return systemDns.lookup(target).shuffled()
++    }
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/client/EhHosts.kt b/app/src/main/kotlin/com/hippo/ehviewer/client/EhHosts.kt
+new file mode 100644
+index 0000000..a454529
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/client/EhHosts.kt
+@@ -0,0 +1,92 @@
++/*
++ * Copyright 2026 ZhanZiyuan
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.hippo.ehviewer.client
++
++import java.net.InetAddress
++
++/**
++ * Address overrides used by [EhDns] when direct connection is enabled.
++ *
++ * Ported from UjuiUjuMandan/EhViewer `patches/0001-anti-dpi.patch`. The addresses are the
++ * most perishable part of direct connection, so they are kept as plain data: when a site
++ * moves, replace the list instead of touching the resolver logic.
++ */
++internal object EhHosts {
++    val hosts: Map<String, List<InetAddress>> by lazy {
++        mapOf(
++            // ExHentai origin servers. These take precedence over the Cloudflare route.
++            "exhentai.org" to addresses(
++                "exhentai.org",
++                "178.175.128.251",
++                "178.175.128.252",
++                "178.175.128.253",
++                "178.175.128.254",
++                "178.175.129.251",
++                "178.175.129.252",
++                "178.175.129.253",
++                "178.175.129.254",
++                "178.175.132.19",
++                "178.175.132.20",
++                "178.175.132.21",
++                "178.175.132.22",
++            ),
++            // Update checks go through the GitHub API.
++            // 140.82.121.5 / 140.82.121.6 are dropped on purpose: unreachable from the mainland.
++            "github.com" to addresses(
++                "github.com",
++                "140.82.113.4",
++                "140.82.114.3",
++                "140.82.116.4",
++                "20.200.245.247",
++                "20.201.28.151",
++                "20.205.243.166",
++                "20.26.156.215",
++                "20.27.177.113",
++                "20.87.245.0",
++                "4.237.22.38",
++            ),
++            "api.github.com" to addresses(
++                "api.github.com",
++                "140.82.114.5",
++                "140.82.114.6",
++                "140.82.116.5",
++                "140.82.116.6",
++                "20.200.245.245",
++                "20.201.28.148",
++                "20.205.243.168",
++                "20.26.156.210",
++                "20.27.177.116",
++                "20.87.245.6",
++                "4.237.22.34",
++            ),
++            "raw.githubusercontent.com" to addresses(
++                "raw.githubusercontent.com",
++                "185.199.108.133",
++                "185.199.109.133",
++                "185.199.110.133",
++                "185.199.111.133",
++            ),
++        )
++    }
++
++    operator fun get(hostname: String): List<InetAddress>? = hosts[hostname]?.takeIf { it.isNotEmpty() }
++
++    private fun addresses(host: String, vararg ips: String): List<InetAddress> = ips.mapNotNull { ip ->
++        // A literal never reaches DNS, but keep the failure local so one bad entry cannot
++        // take down the resolver when the object is first touched.
++        runCatching { InetAddress.getByAddress(host, InetAddress.getByName(ip).address) }.getOrNull()
++    }
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/client/EhSSLSocketFactory.kt b/app/src/main/kotlin/com/hippo/ehviewer/client/EhSSLSocketFactory.kt
+new file mode 100644
+index 0000000..be332bc
+--- /dev/null
++++ b/app/src/main/kotlin/com/hippo/ehviewer/client/EhSSLSocketFactory.kt
+@@ -0,0 +1,78 @@
++/*
++ * Copyright 2026 ZhanZiyuan
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.hippo.ehviewer.client
++
++import java.net.InetAddress
++import java.net.Socket
++import java.security.KeyStore
++import javax.net.ssl.SSLContext
++import javax.net.ssl.SSLSocket
++import javax.net.ssl.SSLSocketFactory
++import javax.net.ssl.TrustManagerFactory
++import javax.net.ssl.X509TrustManager
++import okhttp3.OkHttpClient
++
++/** Thumbnails are served from hosts whose certificate does not carry the request host name. */
++private const val HATH_DOMAIN = "hath.network"
++
++private val delegate: SSLSocketFactory = SSLContext.getInstance("TLS").apply {
++    init(null, null, null)
++}.socketFactory
++
++/**
++ * Drops the TLS SNI extension for fronted domains by handing the socket factory the resolved
++ * address instead of the host name: no SNI is sent for an IP literal, so the extension cannot
++ * be matched on the wire.
++ *
++ * Certificate chain and host name verification are untouched -- OkHttp still verifies against
++ * the request URL, because only the peer host passed to the socket factory is changed.
++ */
++object EhSSLSocketFactory : SSLSocketFactory() {
++    override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
++
++    override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
++
++    override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket =
++        delegate.createSocket(s, peerHost(s, host), port, autoClose) as SSLSocket
++
++    override fun createSocket(host: String, port: Int): Socket = delegate.createSocket(host, port)
++
++    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
++        delegate.createSocket(host, port, localHost, localPort)
++
++    override fun createSocket(host: InetAddress, port: Int): Socket = delegate.createSocket(host, port)
++
++    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
++        delegate.createSocket(address, port, localAddress, localPort)
++
++    private fun peerHost(socket: Socket, host: String): String = when {
++        host in sniFrontedDomains || HATH_DOMAIN in host -> socket.inetAddress.hostAddress
++        else -> host
++    }
++}
++
++/**
++ * Installs [factory] together with the platform trust store, which is exactly what OkHttp
++ * would use by default.
++ */
++fun OkHttpClient.Builder.install(factory: SSLSocketFactory): OkHttpClient.Builder = apply {
++    val trustManager = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
++        .apply { init(null as KeyStore?) }
++        .trustManagers
++        .filterIsInstance<X509TrustManager>()
++        .first()
++    sslSocketFactory(factory, trustManager)
++}
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/ktor/OkhttpExtensions.kt b/app/src/main/kotlin/com/hippo/ehviewer/ktor/OkhttpExtensions.kt
+index 49474de..a0d7e41 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/ktor/OkhttpExtensions.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/ktor/OkhttpExtensions.kt
+@@ -1,14 +1,24 @@
+ package com.hippo.ehviewer.ktor
+
+ import com.ehviewer.core.util.isAtLeastQ
++import com.hippo.ehviewer.Settings
++import com.hippo.ehviewer.client.EhDns
++import com.hippo.ehviewer.client.EhSSLSocketFactory
++import com.hippo.ehviewer.client.install
+ import io.ktor.client.engine.okhttp.OkHttpConfig
++import java.net.Proxy
+ import okhttp3.AsyncDns
+ import okhttp3.android.AndroidAsyncDns
+
+ fun OkHttpConfig.configureClient() {
+     config {
+         retryOnConnectionFailure(false)
+-        if (isAtLeastQ) {
++        if (Settings.directConnect.value) {
++            dns(EhDns)
++            // A system proxy would tunnel the handshake and defeat the SNI replacement.
++            proxy(Proxy.NO_PROXY)
++            install(EhSSLSocketFactory)
++        } else if (isAtLeastQ) {
+             dns(AsyncDns.toDns(AndroidAsyncDns.IPv4, AndroidAsyncDns.IPv6))
+         }
+     }
+diff --git a/app/src/main/kotlin/com/hippo/ehviewer/ui/settings/AdvancedScreen.kt b/app/src/main/kotlin/com/hippo/ehviewer/ui/settings/AdvancedScreen.kt
+index 4097767..6b0a1de 100644
+--- a/app/src/main/kotlin/com/hippo/ehviewer/ui/settings/AdvancedScreen.kt
++++ b/app/src/main/kotlin/com/hippo/ehviewer/ui/settings/AdvancedScreen.kt
+@@ -185,6 +185,16 @@ fun AnimatedVisibilityScope.AdvancedScreen(navigator: DestinationsNavigator) = S
+                 title = { Text(stringResource(id = R.string.settings_advanced_app_language_title)) },
+                 summary = { Text(languages[currentLanguage] ?: getLanguageDisplayName(currentLanguage)) },
+             )
++            SwitchPreference(
++                title = stringResource(id = R.string.settings_advanced_direct_connect),
++                summary = stringResource(id = R.string.settings_advanced_direct_connect_summary),
++                state = Settings.directConnect.asMutableState(),
++            )
++            LaunchedEffect(Unit) {
++                Settings.directConnect.changesFlow().collectLatest {
++                    showRestartDialog()
++                }
++            }
+             if (isCronetAvailable) {
+                 val enableCronet = Settings.enableCronet.asMutableState()
+                 if (BuildConfig.DEBUG || !enableCronet.value) {
+diff --git a/core/i18n/src/commonMain/moko-resources/base/strings.xml b/core/i18n/src/commonMain/moko-resources/base/strings.xml
+index c508abb..7a5c645 100644
+--- a/core/i18n/src/commonMain/moko-resources/base/strings.xml
++++ b/core/i18n/src/commonMain/moko-resources/base/strings.xml
+@@ -379,6 +379,8 @@
+     <string name="settings_advanced_dump_logcat_to">Logcat dumped to %s</string>
+     <string name="settings_advanced_read_cache_size">Read cache size</string>
+     <string name="settings_advanced_app_language_title">App language</string>
++    <string name="settings_advanced_direct_connect">Direct connection</string>
++    <string name="settings_advanced_direct_connect_summary">Resolve E-Hentai and ExHentai through built-in hosts and Cloudflare fronting, and ignore the system proxy. Requires the OkHttp engine.</string>
+     <string name="settings_advanced_enable_cronet">Enable Cronet</string>
+     <string name="settings_advanced_enable_quic">QUIC support</string>
+     <string name="settings_advanced_hardware_bitmap_threshold">Hardware bitmap (better performance) threshold</string>
+diff --git a/core/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml b/core/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml
+index 4be1302..b8052e3 100644
+--- a/core/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml
++++ b/core/i18n/src/commonMain/moko-resources/zh-rCN/strings.xml
+@@ -360,6 +360,8 @@
+     <string name="settings_advanced_dump_logcat_to">已保存日志至 %s</string>
+     <string name="settings_advanced_read_cache_size">阅读缓存大小</string>
+     <string name="settings_advanced_app_language_title">App 界面语言</string>
++    <string name="settings_advanced_direct_connect">直连</string>
++    <string name="settings_advanced_direct_connect_summary">使用内置 Hosts 与域前置访问 E-Hentai / ExHentai，并忽略系统代理；启用后不使用 Cronet 引擎。</string>
+     <string name="settings_advanced_enable_cronet">启用 Cronet</string>
+     <string name="settings_advanced_enable_quic">QUIC 支持</string>
+     <string name="settings_advanced_hardware_bitmap_threshold">硬件位图（性能更好）阈值</string>
